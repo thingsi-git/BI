@@ -227,6 +227,7 @@ class LotTaskPipeline:
         return self.execute_task_query(query=query, module_name="AGE_VISIT")
 
 
+
     # ========================================================
     # COMMON RNH PERFORMANCE TASK GENERATOR
     # HIGH FCR / HIGH MORTALITY / LOW BODY WEIGHT
@@ -240,8 +241,89 @@ class LotTaskPipeline:
         condition,
     ):
 
+        # High FCR only needs RNH.
+        # High Mortality and Low Body Weight use the
+        # set-based Day Entry logic from the Red Farm SP.
+
+        needs_daily = task_type in (
+            "HIGH_MORTALITY",
+            "LOW_BODY_WEIGHT",
+        )
+
+        if needs_daily:
+
+            daily_cte = """
+            filtered_badaily AS MATERIALIZED (
+                SELECT
+                    d.lotnumber,
+                    d.runningage::integer AS runningage,
+                    d.bodyweight::numeric AS bodyweight,
+
+                    ROW_NUMBER() OVER (
+                        PARTITION BY d.lotnumber
+                        ORDER BY d.runningage::integer DESC
+                    ) AS rn
+
+                FROM public.bi_ir_day_entry_set d
+
+                WHERE d.bodyweight > 0
+            ),
+
+            latest_daily AS (
+                SELECT
+                    lotnumber,
+                    runningage,
+                    bodyweight
+                FROM filtered_badaily
+                WHERE rn = 1
+            ),
+            """
+
+            daily_join = """
+            INNER JOIN latest_daily d
+                ON d.lotnumber::text = r.charg::text
+
+            INNER JOIN public.bastandards s
+                ON s.age = d.runningage
+            """
+
+            metric_columns = """
+                CASE
+                    WHEN d.runningage <= 34
+                    THEN 5.0::numeric
+                    ELSE (
+                        s.cmort::numeric
+                        + 0.10 * s.cmort::numeric
+                    )
+                END AS acceptable_mortality,
+
+                d.bodyweight AS actual_bodyweight,
+
+                ROUND(
+                    (
+                        s.cbwg::numeric
+                        - 0.07 * s.cbwg::numeric
+                    ) / 1000.0,
+                    2
+                ) AS acceptable_bodyweight
+            """
+
+        else:
+
+            daily_cte = ""
+            daily_join = ""
+
+            metric_columns = """
+                NULL::numeric AS acceptable_mortality,
+                NULL::numeric AS actual_bodyweight,
+                NULL::numeric AS acceptable_bodyweight
+            """
+
         query = f"""
-        WITH rnh AS MATERIALIZED (
+        WITH
+        {daily_cte}
+
+        rnh AS MATERIALIZED (
             SELECT DISTINCT ON (charg)
 
                 charg,
@@ -257,6 +339,7 @@ class LotTaskPipeline:
                 fieldfcr,
                 chickmort,
                 chicksconsumed,
+
                 currentage,
                 status,
                 is_bit_farm,
@@ -292,56 +375,19 @@ class LotTaskPipeline:
 
                 1.65::numeric AS acceptable_fcr,
 
-                ROUND(
-                    (
-                        r.chickmort::numeric * 100.0
-                    ) / NULLIF(
-                        r.chicksconsumed::numeric, 0
-                    ),
-                    2
+                (
+                    r.chickmort::numeric * 100.0
+                    / NULLIF(
+                        r.chicksconsumed::numeric,
+                        0
+                    )
                 ) AS mortperc,
 
-                CASE
-                    WHEN d.runningage <= 34
-                    THEN 5.0::numeric
-
-                    ELSE (
-                        s.cmort::numeric
-                        + 0.10 * s.cmort::numeric
-                    )
-                END AS acceptable_mortality,
-
-                d.bodyweight::numeric
-                    AS actual_bodyweight,
-
-                ROUND(
-                    (
-                        s.cbwg::numeric
-                        - 0.07 * s.cbwg::numeric
-                    ) / 1000.0,
-                    2
-                ) AS acceptable_bodyweight
+                {metric_columns}
 
             FROM rnh r
 
-            JOIN LATERAL (
-                SELECT
-                    d.runningage::integer AS runningage,
-                    d.bodyweight
-
-                FROM public.bi_ir_day_entry_set d
-
-                WHERE d.lotnumber::text = r.charg::text
-                  AND d.bodyweight > 0
-
-                ORDER BY
-                    d.runningage::integer DESC
-
-                LIMIT 1
-            ) d ON TRUE
-
-            JOIN public.bastandards s
-                ON s.age = d.runningage
+            {daily_join}
         ),
 
         eligible_tasks AS (
@@ -383,7 +429,6 @@ class LotTaskPipeline:
         )
 
         SELECT
-
             e.charg,
             e.bizone,
             e.bizonetext,
@@ -393,7 +438,6 @@ class LotTaskPipeline:
             e.branchtext,
             e.linesupervisor,
             e.cm,
-
             e.task_type,
             e.task_code,
             e.task,
