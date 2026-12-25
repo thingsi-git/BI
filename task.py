@@ -25,7 +25,7 @@ AGE_VISIT_RULES = (
     ("A4", 28, 29),
 )
 
-RED_FARM_RULES = (
+RNH_PERFORMANCE_RULES = (
     {
         "task_type": TASK_TYPE_HIGH_FCR,
         "task_code": "HIGH_FCR",
@@ -227,7 +227,12 @@ class LotTaskPipeline:
         return self.execute_task_query(query=query, module_name="AGE_VISIT")
 
 
-    def generate_red_farm_task(
+    # ========================================================
+    # COMMON RNH PERFORMANCE TASK GENERATOR
+    # HIGH FCR / HIGH MORTALITY / LOW BODY WEIGHT
+    # ========================================================
+
+    def generate_rnh_performance_task(
         self,
         task_type,
         task_code,
@@ -236,46 +241,112 @@ class LotTaskPipeline:
     ):
 
         query = f"""
-        WITH source_lots AS
-        (
-            SELECT DISTINCT ON (lotnumber)
+        WITH rnh AS MATERIALIZED (
+            SELECT DISTINCT ON (charg)
 
-                lotnumber AS charg,
-
+                charg,
                 bizone,
                 bizonetext,
-
                 clusterregion,
                 clusterregiontxt,
-
                 branch,
                 branchtext,
-
                 linesupervisor,
                 cm,
 
                 fieldfcr,
-                acceptable_fcr,
+                chickmort,
+                chicksconsumed,
+                currentage,
+                status,
+                is_bit_farm,
+                to_be_closed
 
-                mortperc,
-                acceptable_mortality,
+            FROM public.bi_gd_rnh_report_rtg
 
-                actual_bodyweight,
-                acceptable_bodyweight
-
-            FROM public.bi_gd_redfarm_report_rtg
-
-            WHERE lotnumber IS NOT NULL
-              AND farm_status = 'Red Farms'
+            WHERE charg IS NOT NULL
+              AND status IN ('R', 'G', 'T')
+              AND is_bit_farm != 1
+              AND currentage <= 66
+              AND to_be_closed != 1
 
             ORDER BY
-                lotnumber,
-                runningage DESC NULLS LAST
+                charg,
+                last_updated DESC NULLS LAST
         ),
 
-        eligible_tasks AS
-        (
+        source_lots AS (
             SELECT
+
+                r.charg,
+                r.bizone,
+                r.bizonetext,
+                r.clusterregion,
+                r.clusterregiontxt,
+                r.branch,
+                r.branchtext,
+                r.linesupervisor,
+                r.cm,
+
+                r.fieldfcr,
+
+                1.65::numeric AS acceptable_fcr,
+
+                ROUND(
+                    (
+                        r.chickmort::numeric * 100.0
+                    ) / NULLIF(
+                        r.chicksconsumed::numeric, 0
+                    ),
+                    2
+                ) AS mortperc,
+
+                CASE
+                    WHEN d.runningage <= 34
+                    THEN 5.0::numeric
+
+                    ELSE (
+                        s.cmort::numeric
+                        + 0.10 * s.cmort::numeric
+                    )
+                END AS acceptable_mortality,
+
+                d.bodyweight::numeric
+                    AS actual_bodyweight,
+
+                ROUND(
+                    (
+                        s.cbwg::numeric
+                        - 0.07 * s.cbwg::numeric
+                    ) / 1000.0,
+                    2
+                ) AS acceptable_bodyweight
+
+            FROM rnh r
+
+            JOIN LATERAL (
+                SELECT
+                    d.runningage::integer AS runningage,
+                    d.bodyweight
+
+                FROM public.bi_ir_day_entry_set d
+
+                WHERE d.lotnumber::text = r.charg::text
+                  AND d.bodyweight > 0
+
+                ORDER BY
+                    d.runningage::integer DESC
+
+                LIMIT 1
+            ) d ON TRUE
+
+            JOIN public.bastandards s
+                ON s.age = d.runningage
+        ),
+
+        eligible_tasks AS (
+            SELECT
+
                 charg,
                 bizone,
                 bizonetext,
@@ -287,9 +358,7 @@ class LotTaskPipeline:
                 cm,
 
                 %s::varchar AS task_type,
-
                 %s::varchar AS task_code,
-
                 %s::text AS task
 
             FROM source_lots
@@ -297,8 +366,7 @@ class LotTaskPipeline:
             WHERE {condition}
         )
 
-        INSERT INTO public.bi_lot_tasks
-        (
+        INSERT INTO public.bi_lot_tasks (
             charg,
             bizone,
             bizonetext,
@@ -315,6 +383,7 @@ class LotTaskPipeline:
         )
 
         SELECT
+
             e.charg,
             e.bizone,
             e.bizonetext,
@@ -324,6 +393,7 @@ class LotTaskPipeline:
             e.branchtext,
             e.linesupervisor,
             e.cm,
+
             e.task_type,
             e.task_code,
             e.task,
@@ -335,8 +405,7 @@ class LotTaskPipeline:
 
         FROM eligible_tasks e
 
-        ON CONFLICT
-        (
+        ON CONFLICT (
             charg,
             task_type,
             task_code
@@ -358,33 +427,45 @@ class LotTaskPipeline:
             module_name=task_type,
         )
 
+    # ========================================================
+    # MODULE 2: HIGH FCR
+    # ========================================================
+
     def generate_high_fcr_tasks(self):
 
-        rule = RED_FARM_RULES[0]
+        rule = RNH_PERFORMANCE_RULES[0]
 
-        return self.generate_red_farm_task(
+        return self.generate_rnh_performance_task(
             task_type=rule["task_type"],
             task_code=rule["task_code"],
             task_name=rule["task_name"],
             condition=rule["condition"],
         )
+
+    # ========================================================
+    # MODULE 3: HIGH MORTALITY
+    # ========================================================
 
     def generate_high_mortality_tasks(self):
 
-        rule = RED_FARM_RULES[1]
+        rule = RNH_PERFORMANCE_RULES[1]
 
-        return self.generate_red_farm_task(
+        return self.generate_rnh_performance_task(
             task_type=rule["task_type"],
             task_code=rule["task_code"],
             task_name=rule["task_name"],
             condition=rule["condition"],
         )
 
+    # ========================================================
+    # MODULE 4: LOW BODY WEIGHT
+    # ========================================================
+
     def generate_low_bodyweight_tasks(self):
 
-        rule = RED_FARM_RULES[2]
+        rule = RNH_PERFORMANCE_RULES[2]
 
-        return self.generate_red_farm_task(
+        return self.generate_rnh_performance_task(
             task_type=rule["task_type"],
             task_code=rule["task_code"],
             task_name=rule["task_name"],
@@ -1315,13 +1396,18 @@ class LotTaskPipeline:
 
         sources = [
 
-            (
+                (
                 "RNH Gold",
                 "bi_gd_rnh_report_rtg",
                 "charg",
                 "status",
                 "last_updated",
-                ("AGE_VISIT",)
+                (
+                    "AGE_VISIT",
+                    "HIGH_FCR",
+                    "HIGH_MORTALITY",
+                    "LOW_BODY_WEIGHT",
+                )
             ),
 
             (
