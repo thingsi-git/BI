@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.bak*
+task_backup_*
+config.py
+.env
+.env.*
