@@ -533,7 +533,8 @@ class LotTaskPipeline:
                 linesupervisor,
                 cm
             FROM public.bi_gd_rnh_report_rtg
-            WHERE charg IS NOT NULL
+                WHERE charg IS NOT NULL
+                AND is_bit_farm != 1
             ORDER BY
                 charg,
                 last_updated DESC NULLS LAST
@@ -610,10 +611,10 @@ class LotTaskPipeline:
                 AT TIME ZONE 'Asia/Kolkata'
             )::date
 
-        FROM red_lifting s
+            FROM red_lifting s
 
-        LEFT JOIN rnh r
-            ON r.charg = s.lotno
+            INNER JOIN rnh r
+                ON r.charg::text = s.lotno::text
 
         ON CONFLICT DO NOTHING
 
